@@ -27,10 +27,37 @@ impl CircBuf {
         }
     }
 
-    /// Writes a value into the buffer, pushing the write position forward.
-    pub fn push(&mut self, sample: [f32; 2]) {
-        self.samples[self.pos] = sample;
-        self.pos = (self.pos + 1) % 2048;
+    /// Writes contiguous planar stereo blocks that do not wrap past the end of the ring.
+    #[inline]
+    pub fn push_planar<T>(&mut self, left: &[T], right: &[T])
+    where
+        T: dasp::Sample + dasp::sample::ToSample<f32>,
+    {
+        let len = left.len();
+        debug_assert_eq!(len, right.len());
+        debug_assert!(self.pos + len <= 2048);
+        let dst = &mut self.samples[self.pos..self.pos + len];
+        for ((out, &l), &r) in dst.iter_mut().zip(left).zip(right) {
+            *out = [l.to_sample(), r.to_sample()];
+        }
+        self.pos = (self.pos + len) & 2047;
+    }
+
+    /// Writes `count` silent frames into the ring buffer.
+    #[inline]
+    pub fn push_silence(&mut self, count: usize) {
+        if count >= 2048 {
+            self.samples.fill([0.0, 0.0]);
+            self.pos = (self.pos + count) & 2047;
+            return;
+        }
+        let first = count.min(2048 - self.pos);
+        self.samples[self.pos..self.pos + first].fill([0.0, 0.0]);
+        let rest = count - first;
+        if rest > 0 {
+            self.samples[..rest].fill([0.0, 0.0]);
+        }
+        self.pos = (self.pos + count) & 2047;
     }
 
     /// Returns one half of the inner buffer, the one that is not currently
@@ -88,6 +115,21 @@ trait Stream: dasp::signal::Signal<Frame = [i16; 2]> + Send + Sync {
     /// The sample rate of the underlying audio source of this stream. For example, this will return
     /// 22050 when playing a 22KHz audio file, even if the output rate is 44KHz.
     fn source_sample_rate(&self) -> u16;
+
+    /// Fills up to `buf.len()` stereo frames from this stream, stopping once
+    /// `is_exhausted()` is `true` before a frame is pulled. Returns the number
+    /// of frames written.
+    fn fill_frames(&mut self, buf: &mut [[i16; 2]]) -> usize {
+        let mut written = 0;
+        for dst in buf.iter_mut() {
+            if self.is_exhausted() {
+                break;
+            }
+            *dst = self.next();
+            written += 1;
+        }
+        written
+    }
 }
 
 /// A stream that wraps a `Decoder`.
@@ -117,6 +159,23 @@ impl<D: Decoder> Stream for DecoderStream<D> {
     #[inline]
     fn source_sample_rate(&self) -> u16 {
         self.decoder.sample_rate()
+    }
+
+    fn fill_frames(&mut self, buf: &mut [[i16; 2]]) -> usize {
+        if self.is_exhausted || buf.is_empty() {
+            return 0;
+        }
+        let n = self.decoder.fill_frames(buf);
+        self.position += n as u32;
+        if n < buf.len() {
+            // Preserve per-frame `next()` semantics: the frame that observes EOF
+            // marks the stream exhausted and yields `[0, 0]`.
+            self.is_exhausted = true;
+            buf[n] = [0, 0];
+            n + 1
+        } else {
+            n
+        }
     }
 }
 
@@ -337,18 +396,8 @@ impl AudioMixer {
     }
 
     /// Transforms a `Stream` into a new `Stream` that matches the output sample rate.
-    fn make_resampler<S: Stream>(&self, mut stream: S) -> impl Stream + use<S> {
-        // TODO: Allow interpolator to be user-configurable?
-        let left = stream.next();
-        let right = stream.next();
-        let interpolator = dasp::interpolate::linear::Linear::new(left, right);
-        let sample_rate = stream.source_sample_rate().into();
-        ConverterStream(dasp::signal::interpolate::Converter::from_hz_to_hz(
-            stream,
-            interpolator,
-            sample_rate,
-            self.output_sample_rate.into(),
-        ))
+    fn make_resampler<S: Stream>(&self, stream: S) -> ResamplerStream<S> {
+        ResamplerStream::new(stream, self.output_sample_rate)
     }
 
     /// Creates a `Stream` for an "event" that decodes and resamples the audio stream to the
@@ -436,7 +485,7 @@ impl AudioMixer {
         sound_instances: &mut SlotMap<SoundInstanceHandle, SoundInstance>,
         volume: f32,
         num_channels: u8,
-        mut output_buffer: &mut [T],
+        output_buffer: &mut [T],
         output_memory: &mut CircBuf,
     ) where
         T: 'a
@@ -445,45 +494,198 @@ impl AudioMixer {
             + dasp::sample::ToSample<f32>
             + dasp::sample::FromSample<i16>,
     {
-        use dasp::{
-            Sample,
-            frame::{Frame, Stereo},
-        };
-        use std::ops::DerefMut;
+        use dasp::{Sample, frame::Frame};
+
+        const MIX_BLOCK_FRAMES: usize = 256;
+
+        let num_channels = usize::from(num_channels);
+        assert!(num_channels > 0, "num_channels must be non-zero");
+
+        let total_frames = output_buffer.len() / num_channels;
+        if total_frames == 0 {
+            sound_instances.retain(|_, sound| sound.active);
+            return;
+        }
+
+        if sound_instances.is_empty() {
+            if num_channels <= 2 {
+                output_buffer[..total_frames * num_channels].fill(T::EQUILIBRIUM);
+            } else {
+                for buf_frame in output_buffer.chunks_exact_mut(num_channels) {
+                    buf_frame[0] = T::EQUILIBRIUM;
+                    buf_frame[1] = T::EQUILIBRIUM;
+                }
+            }
+            output_memory.push_silence(total_frames);
+            return;
+        }
 
         // Adapt the volume for logarithmic hearing.
-        let volume = ((10_f32.powf(81_f32.log10() * volume) - 1.0) / 80.0).to_sample();
+        let volume_f32 = (10_f32.powf(81_f32.log10() * volume) - 1.0) / 80.0;
+        let volume: T::Float = volume_f32.to_sample();
 
-        // For each sample, mix the samples from all active sound instances.
-        for buf_frame in output_buffer
-            .deref_mut()
-            .chunks_exact_mut(num_channels.into())
-        {
-            let mut output_frame = Stereo::<T::Signed>::EQUILIBRIUM;
+        // Check whether multiplying an `i16` sample by `g` via `(s as f32) * g`
+        // stays strictly in normal `f32` range so `((s / 32768) * g) * 32768`
+        // cancels the exact power-of-two scale without rounding or subnormal drift.
+        #[inline]
+        fn is_normal_gain(g: f32) -> bool {
+            let a = g.abs();
+            a == 0.0 || (1e-30..=1e30).contains(&a)
+        }
+
+        let mut src_frames = [[0i16; 2]; MIX_BLOCK_FRAMES];
+        let mut src_l = [0i16; MIX_BLOCK_FRAMES];
+        let mut src_r = [0i16; MIX_BLOCK_FRAMES];
+        let mut tr_l = [0i16; MIX_BLOCK_FRAMES];
+        let mut tr_r = [0i16; MIX_BLOCK_FRAMES];
+        let mut acc_l = [T::EQUILIBRIUM; MIX_BLOCK_FRAMES];
+        let mut acc_r = [T::EQUILIBRIUM; MIX_BLOCK_FRAMES];
+
+        let mut frames_done = 0;
+        while frames_done < total_frames {
+            // Never cross a 1024-frame peak window boundary mid-block so
+            // `update_peak()` fires at the exact same sample positions as the
+            // per-frame loop and `output_memory` writes stay contiguous.
+            let until_peak = 1024 - (output_memory.pos & 1023);
+            let chunk = (total_frames - frames_done)
+                .min(MIX_BLOCK_FRAMES)
+                .min(until_peak);
+
+            acc_l[..chunk].fill(T::EQUILIBRIUM);
+            acc_r[..chunk].fill(T::EQUILIBRIUM);
+
             for (_, sound) in sound_instances.iter_mut() {
-                if sound.active && !sound.stream.is_exhausted() {
-                    let sound_frame = sound.stream.next();
-                    let [left_0, left_1] = sound_frame.mul_amp(sound.left_transform);
-                    let [right_0, right_1] = sound_frame.mul_amp(sound.right_transform);
-                    let mut sound_frame: Stereo<T> = [
-                        Sample::add_amp(left_0, left_1).to_sample(),
-                        Sample::add_amp(right_0, right_1).to_sample(),
-                    ];
-                    sound_frame = sound_frame.scale_amp(volume);
-
-                    sound.range.0[0] = sound.range.0[0].min(sound_frame[0].to_sample());
-                    sound.range.0[1] = sound.range.0[1].min(sound_frame[1].to_sample());
-
-                    sound.range.1[0] = sound.range.1[0].max(sound_frame[0].to_sample());
-                    sound.range.1[1] = sound.range.1[1].max(sound_frame[1].to_sample());
-
-                    output_frame = output_frame.add_amp(sound_frame);
-                } else {
+                if !sound.active {
+                    continue;
+                }
+                if sound.stream.is_exhausted() {
                     sound.active = false;
+                    continue;
+                }
+
+                let n = sound.stream.fill_frames(&mut src_frames[..chunk]);
+                if n < chunk {
+                    sound.active = false;
+                }
+                if n == 0 {
+                    continue;
+                }
+
+                let lt = sound.left_transform;
+                let rt = sound.right_transform;
+
+                // Apply per-voice stereo transform into planar `tr_l[..n]`, `tr_r[..n]`.
+                if lt == [1.0, 0.0] && rt == [0.0, 1.0] {
+                    for i in 0..n {
+                        tr_l[i] = src_frames[i][0];
+                        tr_r[i] = src_frames[i][1];
+                    }
+                } else if lt[1] == 0.0 && rt[0] == 0.0 {
+                    let (l0, r1) = (lt[0], rt[1]);
+                    if is_normal_gain(l0) && is_normal_gain(r1) {
+                        for i in 0..n {
+                            src_l[i] = src_frames[i][0];
+                            src_r[i] = src_frames[i][1];
+                        }
+                        for (dst, &s) in tr_l[..n].iter_mut().zip(&src_l[..n]) {
+                            *dst = (f32::from(s) * l0) as i16;
+                        }
+                        for (dst, &s) in tr_r[..n].iter_mut().zip(&src_r[..n]) {
+                            *dst = (f32::from(s) * r1) as i16;
+                        }
+                    } else {
+                        for i in 0..n {
+                            tr_l[i] = Sample::mul_amp(src_frames[i][0], l0);
+                            tr_r[i] = Sample::mul_amp(src_frames[i][1], r1);
+                        }
+                    }
+                } else if is_normal_gain(lt[0])
+                    && is_normal_gain(lt[1])
+                    && is_normal_gain(rt[0])
+                    && is_normal_gain(rt[1])
+                {
+                    let (l0, l1) = (lt[0], lt[1]);
+                    let (r0, r1) = (rt[0], rt[1]);
+                    for i in 0..n {
+                        src_l[i] = src_frames[i][0];
+                        src_r[i] = src_frames[i][1];
+                    }
+                    for ((dst_l, dst_r), (&sl, &sr)) in tr_l[..n]
+                        .iter_mut()
+                        .zip(&mut tr_r[..n])
+                        .zip(src_l[..n].iter().zip(&src_r[..n]))
+                    {
+                        let sl_f = f32::from(sl);
+                        let sr_f = f32::from(sr);
+                        let left_0 = (sl_f * l0) as i16;
+                        let left_1 = (sr_f * l1) as i16;
+                        let right_0 = (sl_f * r0) as i16;
+                        let right_1 = (sr_f * r1) as i16;
+                        *dst_l = Sample::add_amp(left_0, left_1);
+                        *dst_r = Sample::add_amp(right_0, right_1);
+                    }
+                } else {
+                    for i in 0..n {
+                        let [left_0, left_1] = src_frames[i].mul_amp(lt);
+                        let [right_0, right_1] = src_frames[i].mul_amp(rt);
+                        tr_l[i] = Sample::add_amp(left_0, left_1);
+                        tr_r[i] = Sample::add_amp(right_0, right_1);
+                    }
+                }
+
+                // Track per-voice range in `i16` domain when master volume is non-negative
+                // (since `i16 -> T -> * volume -> f32` is monotonic), leaving the mix
+                // accumulation loops free of float min/max reductions for vectorization.
+                if volume_f32 >= 0.0 {
+                    let mut lo_l = i16::MAX;
+                    let mut hi_l = i16::MIN;
+                    for &v in &tr_l[..n] {
+                        lo_l = lo_l.min(v);
+                        hi_l = hi_l.max(v);
+                    }
+                    let mut lo_r = i16::MAX;
+                    let mut hi_r = i16::MIN;
+                    for &v in &tr_r[..n] {
+                        lo_r = lo_r.min(v);
+                        hi_r = hi_r.max(v);
+                    }
+                    let min_l: f32 = Sample::mul_amp(lo_l.to_sample::<T>(), volume).to_sample();
+                    let max_l: f32 = Sample::mul_amp(hi_l.to_sample::<T>(), volume).to_sample();
+                    let min_r: f32 = Sample::mul_amp(lo_r.to_sample::<T>(), volume).to_sample();
+                    let max_r: f32 = Sample::mul_amp(hi_r.to_sample::<T>(), volume).to_sample();
+                    sound.range.0[0] = sound.range.0[0].min(min_l);
+                    sound.range.0[1] = sound.range.0[1].min(min_r);
+                    sound.range.1[0] = sound.range.1[0].max(max_l);
+                    sound.range.1[1] = sound.range.1[1].max(max_r);
+
+                    for (al, &vl) in acc_l[..n].iter_mut().zip(&tr_l[..n]) {
+                        *al = al.add_amp(Sample::mul_amp(vl.to_sample::<T>(), volume));
+                    }
+                    for (ar, &vr) in acc_r[..n].iter_mut().zip(&tr_r[..n]) {
+                        *ar = ar.add_amp(Sample::mul_amp(vr.to_sample::<T>(), volume));
+                    }
+                } else {
+                    let mut min_l = sound.range.0[0];
+                    let mut min_r = sound.range.0[1];
+                    let mut max_l = sound.range.1[0];
+                    let mut max_r = sound.range.1[1];
+                    for i in 0..n {
+                        let sl = Sample::mul_amp(tr_l[i].to_sample::<T>(), volume);
+                        let sr = Sample::mul_amp(tr_r[i].to_sample::<T>(), volume);
+                        let fl: f32 = sl.to_sample();
+                        let fr: f32 = sr.to_sample();
+                        min_l = min_l.min(fl);
+                        min_r = min_r.min(fr);
+                        max_l = max_l.max(fl);
+                        max_r = max_r.max(fr);
+                        acc_l[i] = acc_l[i].add_amp(sl);
+                        acc_r[i] = acc_r[i].add_amp(sr);
+                    }
+                    sound.range = ([min_l, min_r], [max_l, max_r]);
                 }
             }
 
-            output_memory.push([output_frame[0].to_sample(), output_frame[1].to_sample()]);
+            output_memory.push_planar(&acc_l[..chunk], &acc_r[..chunk]);
 
             if output_memory.pos == 0 || output_memory.pos == 1024 {
                 for (_, sound) in sound_instances.iter_mut() {
@@ -491,9 +693,33 @@ impl AudioMixer {
                 }
             }
 
-            for (buf_sample, output_sample) in buf_frame.iter_mut().zip(output_frame.iter()) {
-                *buf_sample = *output_sample;
+            let out_chunk = &mut output_buffer
+                [frames_done * num_channels..(frames_done + chunk) * num_channels];
+            if num_channels == 2 {
+                for ((dst, &l), &r) in out_chunk
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(&acc_l[..chunk])
+                    .zip(&acc_r[..chunk])
+                {
+                    dst[0] = l;
+                    dst[1] = r;
+                }
+            } else if num_channels == 1 {
+                out_chunk.copy_from_slice(&acc_l[..chunk]);
+            } else {
+                for ((buf_frame, &l), &r) in out_chunk
+                    .chunks_exact_mut(num_channels)
+                    .zip(&acc_l[..chunk])
+                    .zip(&acc_r[..chunk])
+                {
+                    buf_frame[0] = l;
+                    buf_frame[1] = r;
+                }
             }
+
+            frames_done += chunk;
         }
 
         // Remove all dead sounds.
@@ -877,45 +1103,320 @@ impl Stream for EventSoundStream {
     fn source_sample_rate(&self) -> u16 {
         self.decoder.sample_rate()
     }
+
+    fn fill_frames(&mut self, buf: &mut [[i16; 2]]) -> usize {
+        let mut written = 0;
+        while written < buf.len() && !self.is_exhausted {
+            let rem = buf.len() - written;
+            let want = match self.end_sample_frame {
+                Some(end) => rem.min(end.saturating_sub(self.cur_sample_frame) as usize + 1),
+                None => rem,
+            };
+            let n = self.decoder.fill_frames(&mut buf[written..written + want]);
+            self.cur_sample_frame += n as u32;
+            written += n;
+            if n < want {
+                self.next_loop();
+                if self.is_exhausted {
+                    buf[written] = [0, 0];
+                    written += 1;
+                    break;
+                }
+            } else if let Some(end) = self.end_sample_frame
+                && self.cur_sample_frame > end
+            {
+                self.next_loop();
+            }
+        }
+        written
+    }
 }
 
-/// A stream that converts a source stream to a different sample rate.
-struct ConverterStream<S, I>(dasp::signal::interpolate::Converter<S, I>)
-where
-    S: Stream,
-    I: dasp::interpolate::Interpolator<Frame = [i16; 2]>;
+/// A stream that linearly resamples a source stream to the output sample rate,
+/// using a block pass-through when source and target rates match.
+struct ResamplerStream<S: Stream> {
+    source: S,
+    left: [i16; 2],
+    right: [i16; 2],
+    interpolation_value: f64,
+    source_to_target_ratio: f64,
+}
 
-impl<S, I> Stream for ConverterStream<S, I>
-where
-    S: Stream,
-    I: dasp::interpolate::Interpolator<Frame = [i16; 2]> + Send + Sync,
-{
+impl<S: Stream> ResamplerStream<S> {
+    fn new(mut source: S, output_sample_rate: u32) -> Self {
+        let left = source.next();
+        let right = source.next();
+        let ratio = f64::from(source.source_sample_rate()) / f64::from(output_sample_rate);
+        assert!(
+            ratio > 0.0,
+            "We can't yield any frames at 0 times a second!"
+        );
+        Self {
+            source,
+            left,
+            right,
+            interpolation_value: 0.0,
+            source_to_target_ratio: ratio,
+        }
+    }
+
+    #[inline]
+    fn interpolate_pair(left: [i16; 2], right: [i16; 2], x: f64) -> [i16; 2] {
+        use dasp::Sample;
+        let l0 = left[0].to_sample::<f64>();
+        let r0 = right[0].to_sample::<f64>();
+        let l1 = left[1].to_sample::<f64>();
+        let r1 = right[1].to_sample::<f64>();
+        [
+            ((r0 - l0) * x + l0).to_sample(),
+            ((r1 - l1) * x + l1).to_sample(),
+        ]
+    }
+}
+
+impl<S: Stream> Stream for ResamplerStream<S> {
     #[inline]
     fn source_position(&self) -> u32 {
-        self.0.source().source_position()
+        self.source.source_position()
     }
 
     #[inline]
     fn source_sample_rate(&self) -> u16 {
-        self.0.source().source_sample_rate()
+        self.source.source_sample_rate()
+    }
+
+    fn fill_frames(&mut self, buf: &mut [[i16; 2]]) -> usize {
+        if buf.is_empty() {
+            return 0;
+        }
+
+        // Exact 1:1 sample rate fast path: no interpolation needed.
+        if self.source_to_target_ratio == 1.0 {
+            let mut written = 0;
+            if self.interpolation_value == 0.0 {
+                buf[0] = self.left;
+                self.interpolation_value = 1.0;
+                written = 1;
+            }
+            if written == buf.len() || self.source.is_exhausted() {
+                return written;
+            }
+            if self.interpolation_value == 1.0 {
+                let rem = &mut buf[written..];
+                let old_right = self.right;
+                let pulled = self.source.fill_frames(rem);
+                if pulled == 0 {
+                    return written;
+                }
+                let new_right = rem[pulled - 1];
+                rem.copy_within(0..pulled - 1, 1);
+                rem[0] = old_right;
+                self.left = rem[pulled - 1];
+                self.right = new_right;
+                return written + pulled;
+            }
+        }
+
+        // Exact 2x upsampling fast path (e.g. 22.05 kHz -> 44.1 kHz, 11.025 kHz -> 22.05 kHz):
+        // since 32768 and 0.5 are exact powers of 2 in f64, `((r - l) * 0.5 + l)` truncated to i16
+        // is bit-identical to `((i32::from(l) + i32::from(r)) / 2) as i16` for all i16 inputs.
+        if self.source_to_target_ratio == 0.5
+            && (self.interpolation_value == 0.0
+                || self.interpolation_value == 0.5
+                || self.interpolation_value == 1.0)
+        {
+            const SRC_CHUNK: usize = 128;
+            let mut src_buf = [[0i16; 2]; SRC_CHUNK];
+            let mut written = 0;
+            let mut interp = self.interpolation_value;
+            let mut left = self.left;
+            let mut right = self.right;
+
+            while written < buf.len() {
+                if interp == 0.0 {
+                    buf[written] = left;
+                    interp = 0.5;
+                    written += 1;
+                    if written == buf.len() {
+                        break;
+                    }
+                }
+                if interp == 0.5 {
+                    buf[written] = [
+                        ((i32::from(left[0]) + i32::from(right[0])) / 2) as i16,
+                        ((i32::from(left[1]) + i32::from(right[1])) / 2) as i16,
+                    ];
+                    interp = 1.0;
+                    written += 1;
+                    if written == buf.len() {
+                        break;
+                    }
+                }
+                // `interp == 1.0`: need new source frames.
+                if self.source.is_exhausted() {
+                    break;
+                }
+                let rem_out = buf.len() - written;
+                let want_src = rem_out.div_ceil(2).min(SRC_CHUNK);
+                let pulled = self.source.fill_frames(&mut src_buf[..want_src]);
+                if pulled == 0 {
+                    break;
+                }
+                for &next_right in &src_buf[..pulled] {
+                    left = right;
+                    right = next_right;
+                    buf[written] = left;
+                    written += 1;
+                    if written == buf.len() {
+                        interp = 0.5;
+                        break;
+                    }
+                    buf[written] = [
+                        ((i32::from(left[0]) + i32::from(right[0])) / 2) as i16,
+                        ((i32::from(left[1]) + i32::from(right[1])) / 2) as i16,
+                    ];
+                    written += 1;
+                    interp = 1.0;
+                }
+            }
+
+            self.left = left;
+            self.right = right;
+            self.interpolation_value = interp;
+            return written;
+        }
+
+        // General linear resampling path with block-pulled source frames.
+        const SRC_CHUNK: usize = 256;
+        let mut src_buf = [[0i16; 2]; SRC_CHUNK];
+        let mut written = 0;
+        let ratio = self.source_to_target_ratio;
+        let mut interp = self.interpolation_value;
+        let mut left = self.left;
+        let mut right = self.right;
+        let mut left_f = [f64::from(left[0]), f64::from(left[1])];
+        let mut diff_f = [
+            f64::from(right[0]) - left_f[0],
+            f64::from(right[1]) - left_f[1],
+        ];
+
+        while written < buf.len() {
+            if self.source.is_exhausted() && interp >= 1.0 {
+                break;
+            }
+
+            // Determine exact number of source advances for up to `buf.len() - written`
+            // output frames, bounded so source pulls fit in `SRC_CHUNK`.
+            let mut sim_interp = interp;
+            let mut needed = 0usize;
+            let mut out_plan = 0usize;
+            let max_out = buf.len() - written;
+            while out_plan < max_out {
+                let mut adv = 0usize;
+                let mut next_interp = sim_interp;
+                while next_interp >= 1.0 {
+                    adv += 1;
+                    next_interp -= 1.0;
+                }
+                if needed + adv > SRC_CHUNK {
+                    break;
+                }
+                needed += adv;
+                sim_interp = next_interp + ratio;
+                out_plan += 1;
+            }
+
+            // Handle extreme downsampling where a single output step needs > SRC_CHUNK advances.
+            if out_plan == 0 {
+                while interp >= 1.0 {
+                    left = right;
+                    right = self.source.next();
+                    interp -= 1.0;
+                }
+                left_f = [f64::from(left[0]), f64::from(left[1])];
+                diff_f = [
+                    f64::from(right[0]) - left_f[0],
+                    f64::from(right[1]) - left_f[1],
+                ];
+                buf[written] = [
+                    (diff_f[0] * interp + left_f[0]) as i16,
+                    (diff_f[1] * interp + left_f[1]) as i16,
+                ];
+                interp += ratio;
+                written += 1;
+                continue;
+            }
+
+            let pulled = if needed > 0 && !self.source.is_exhausted() {
+                self.source.fill_frames(&mut src_buf[..needed])
+            } else {
+                0
+            };
+            let source_exhausted_after_pull = self.source.is_exhausted();
+            let mut src_idx = 0usize;
+
+            for _ in 0..out_plan {
+                if src_idx >= pulled && source_exhausted_after_pull && interp >= 1.0 {
+                    break;
+                }
+                let mut advanced = false;
+                while interp >= 1.0 {
+                    left = right;
+                    right = if src_idx < pulled {
+                        let f = src_buf[src_idx];
+                        src_idx += 1;
+                        f
+                    } else {
+                        [0, 0]
+                    };
+                    interp -= 1.0;
+                    advanced = true;
+                }
+                if advanced {
+                    left_f = [f64::from(left[0]), f64::from(left[1])];
+                    diff_f = [
+                        f64::from(right[0]) - left_f[0],
+                        f64::from(right[1]) - left_f[1],
+                    ];
+                }
+                buf[written] = [
+                    (diff_f[0] * interp + left_f[0]) as i16,
+                    (diff_f[1] * interp + left_f[1]) as i16,
+                ];
+                interp += ratio;
+                written += 1;
+            }
+
+            if source_exhausted_after_pull && src_idx >= pulled && interp >= 1.0 {
+                break;
+            }
+        }
+
+        self.left = left;
+        self.right = right;
+        self.interpolation_value = interp;
+        written
     }
 }
 
-impl<S, I> dasp::signal::Signal for ConverterStream<S, I>
-where
-    S: Stream,
-    I: dasp::interpolate::Interpolator<Frame = [i16; 2]> + Send + Sync,
-{
+impl<S: Stream> dasp::signal::Signal for ResamplerStream<S> {
     type Frame = [i16; 2];
 
     #[inline]
     fn next(&mut self) -> [i16; 2] {
-        self.0.next()
+        while self.interpolation_value >= 1.0 {
+            self.left = self.right;
+            self.right = self.source.next();
+            self.interpolation_value -= 1.0;
+        }
+        let out = Self::interpolate_pair(self.left, self.right, self.interpolation_value);
+        self.interpolation_value += self.source_to_target_ratio;
+        out
     }
 
     #[inline]
     fn is_exhausted(&self) -> bool {
-        self.0.is_exhausted()
+        self.source.is_exhausted() && self.interpolation_value >= 1.0
     }
 }
 
@@ -952,6 +1453,22 @@ where
     #[inline]
     fn source_sample_rate(&self) -> u16 {
         self.stream.source_sample_rate()
+    }
+
+    fn fill_frames(&mut self, buf: &mut [[i16; 2]]) -> usize {
+        if self.envelope.is_exhausted() {
+            return 0;
+        }
+        let n = self.stream.fill_frames(buf);
+        let mut written = 0;
+        for frame in &mut buf[..n] {
+            if self.envelope.is_exhausted() {
+                break;
+            }
+            *frame = dasp::frame::Frame::mul_amp(*frame, self.envelope.next());
+            written += 1;
+        }
+        written
     }
 }
 
@@ -1164,4 +1681,442 @@ macro_rules! impl_audio_mixer_backend {
             self.$mixer.get_sample_history()
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dasp::signal::Signal;
+    use swf::{Sound, SoundEnvelopePoint, SoundEvent, SoundFormat, SoundInfo};
+
+    fn default_sound_info() -> SoundInfo {
+        SoundInfo {
+            event: SoundEvent::Event,
+            in_sample: None,
+            out_sample: None,
+            num_loops: 1,
+            envelope: None,
+        }
+    }
+
+    fn gen_pcm16(frames: usize, stereo: bool, seed: u64) -> Vec<u8> {
+        let mut s = seed;
+        let samples = frames * if stereo { 2 } else { 1 };
+        let mut out = Vec::with_capacity(samples * 2);
+        for i in 0..samples {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let sample = if i % 199 == 0 {
+                if (i / 199) % 2 == 0 { 24000 } else { -24000 }
+            } else {
+                ((s >> 48) as i16) / 6
+            };
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    fn pcm16_to_frames(bytes: &[u8]) -> Vec<[i16; 2]> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                [
+                    i16::from_le_bytes([c[0], c[1]]),
+                    i16::from_le_bytes([c[2], c[3]]),
+                ]
+            })
+            .collect()
+    }
+
+    /// Independent scalar per-frame reference matching `AudioMixer::mix_audio` for 1:1 streams.
+    fn ref_mix_1to1<T>(
+        voices: &[Vec<[i16; 2]>],
+        transforms: &[SoundTransform],
+        volume: f32,
+        total_frames: usize,
+    ) -> (Vec<T>, [[f32; 2]; 1024], Vec<[f32; 2]>)
+    where
+        T: Default
+            + Copy
+            + dasp::Sample<Signed = T>
+            + dasp::sample::ToSample<f32>
+            + dasp::sample::FromSample<i16>,
+    {
+        use dasp::{Sample, frame::Frame};
+        let vol: T::Float = ((10_f32.powf(81_f32.log10() * volume) - 1.0) / 80.0).to_sample();
+        let mut out = vec![T::EQUILIBRIUM; total_frames * 2];
+        let mut mem = [[0.0f32; 2]; 2048];
+        let mut pos = 0usize;
+        let mut ranges = vec![([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]); voices.len()];
+        let mut peaks = vec![[0.0f32; 2]; voices.len()];
+
+        for f in 0..total_frames {
+            let mut acc = [T::EQUILIBRIUM; 2];
+            for (vi, pcm) in voices.iter().enumerate() {
+                if f < pcm.len() {
+                    let s = pcm[f];
+                    let t = &transforms[vi];
+                    let [l0, l1] = s.mul_amp([t.left_to_left, t.right_to_left]);
+                    let [r0, r1] = s.mul_amp([t.left_to_right, t.right_to_right]);
+                    let sf: [T; 2] = [
+                        Sample::mul_amp(Sample::add_amp(l0, l1).to_sample::<T>(), vol),
+                        Sample::mul_amp(Sample::add_amp(r0, r1).to_sample::<T>(), vol),
+                    ];
+                    ranges[vi].0[0] = ranges[vi].0[0].min(sf[0].to_sample());
+                    ranges[vi].0[1] = ranges[vi].0[1].min(sf[1].to_sample());
+                    ranges[vi].1[0] = ranges[vi].1[0].max(sf[0].to_sample());
+                    ranges[vi].1[1] = ranges[vi].1[1].max(sf[1].to_sample());
+                    acc = acc.add_amp(sf);
+                }
+            }
+            mem[pos] = [acc[0].to_sample(), acc[1].to_sample()];
+            pos = (pos + 1) % 2048;
+            if pos == 0 || pos == 1024 {
+                for vi in 0..voices.len() {
+                    peaks[vi] = [
+                        (ranges[vi].1[0] - ranges[vi].0[0]) / 2.0,
+                        (ranges[vi].1[1] - ranges[vi].0[1]) / 2.0,
+                    ];
+                    ranges[vi] = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+                }
+            }
+            out[2 * f] = acc[0];
+            out[2 * f + 1] = acc[1];
+        }
+        let hist: [[f32; 2]; 1024] = if pos < 1024 {
+            mem[1024..2048].try_into().unwrap()
+        } else {
+            mem[0..1024].try_into().unwrap()
+        };
+        (out, hist, peaks)
+    }
+
+    #[test]
+    fn mix_audio_f32_and_i16_matches_scalar_reference() {
+        let transforms = vec![
+            // Identity transform fast path
+            SoundTransform {
+                left_to_left: 1.0,
+                left_to_right: 0.0,
+                right_to_left: 0.0,
+                right_to_right: 1.0,
+            },
+            // Diagonal volume/pan fast path (normal gains)
+            SoundTransform {
+                left_to_left: 0.45,
+                left_to_right: 0.0,
+                right_to_left: 0.0,
+                right_to_right: 0.35,
+            },
+            // Full 2x2 stereo matrix (normal gains)
+            SoundTransform {
+                left_to_left: 0.3,
+                left_to_right: 0.15,
+                right_to_left: -0.1,
+                right_to_right: 0.25,
+            },
+            // Diagonal subnormal gain fallback
+            SoundTransform {
+                left_to_left: 1e-35,
+                left_to_right: 0.0,
+                right_to_left: 0.0,
+                right_to_right: 0.2,
+            },
+            // General 2x2 with subnormal fallback
+            SoundTransform {
+                left_to_left: 1e-35,
+                left_to_right: 0.1,
+                right_to_left: 0.05,
+                right_to_right: 0.2,
+            },
+        ];
+        let lens = [2600usize, 1024, 513, 2600, 2600];
+        let voice_bytes: Vec<Vec<u8>> = lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| gen_pcm16(len, true, 500 + i as u64))
+            .collect();
+        let ref_voices: Vec<Vec<[i16; 2]>> =
+            voice_bytes.iter().map(|b| pcm16_to_frames(b)).collect();
+
+        // Check f32 output (0 ULP exact) across irregular mix chunk boundaries crossing 1024 & 2048.
+        {
+            let mut mixer = AudioMixer::new(2, 44100);
+            mixer.set_volume(0.75);
+            let mut insts = Vec::new();
+            for (i, bytes) in voice_bytes.iter().enumerate() {
+                let s = Sound {
+                    id: i as u16,
+                    format: SoundFormat {
+                        compression: AudioCompression::Uncompressed,
+                        sample_rate: 44100,
+                        is_stereo: true,
+                        is_16_bit: true,
+                    },
+                    num_samples: lens[i] as u32,
+                    data: bytes,
+                };
+                let h = mixer.register_sound(&s).unwrap();
+                let inst = mixer.start_sound(h, &default_sound_info()).unwrap();
+                mixer.set_sound_transform(inst, transforms[i].clone());
+                insts.push(inst);
+            }
+            let mut out = vec![0.0f32; 2500 * 2];
+            mixer.mix(&mut out[0..350 * 2]);
+            mixer.mix(&mut out[350 * 2..1050 * 2]);
+            mixer.mix(&mut out[1050 * 2..2500 * 2]);
+
+            let (ref_out, ref_hist, ref_peaks) =
+                ref_mix_1to1::<f32>(&ref_voices, &transforms, 0.75, 2500);
+            for (i, (a, b)) in out.iter().zip(&ref_out).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "f32 diff at sample {i}");
+            }
+            let hist = mixer.get_sample_history();
+            for i in 0..1024 {
+                assert_eq!(hist[i][0].to_bits(), ref_hist[i][0].to_bits());
+                assert_eq!(hist[i][1].to_bits(), ref_hist[i][1].to_bits());
+            }
+            assert_eq!(mixer.get_sound_peak(insts[0]).unwrap(), ref_peaks[0]);
+            assert_eq!(mixer.get_sound_peak(insts[3]).unwrap(), ref_peaks[3]);
+            assert_eq!(mixer.get_sound_peak(insts[4]).unwrap(), ref_peaks[4]);
+            assert!(mixer.get_sound_position(insts[1]).is_none());
+            assert!(mixer.get_sound_position(insts[2]).is_none());
+        }
+
+        // Check i16 output (0 LSB exact).
+        {
+            let mut mixer = AudioMixer::new(2, 44100);
+            mixer.set_volume(0.6);
+            for (i, bytes) in voice_bytes.iter().enumerate() {
+                let s = Sound {
+                    id: i as u16,
+                    format: SoundFormat {
+                        compression: AudioCompression::Uncompressed,
+                        sample_rate: 44100,
+                        is_stereo: true,
+                        is_16_bit: true,
+                    },
+                    num_samples: lens[i] as u32,
+                    data: bytes,
+                };
+                let h = mixer.register_sound(&s).unwrap();
+                let inst = mixer.start_sound(h, &default_sound_info()).unwrap();
+                mixer.set_sound_transform(inst, transforms[i].clone());
+            }
+            let mut out = vec![0i16; 2100 * 2];
+            mixer.mix(&mut out[0..333 * 2]);
+            mixer.mix(&mut out[333 * 2..1024 * 2]);
+            mixer.mix(&mut out[1024 * 2..2100 * 2]);
+
+            let (ref_out, ref_hist, _) = ref_mix_1to1::<i16>(&ref_voices, &transforms, 0.6, 2100);
+            assert_eq!(out, ref_out);
+            let hist = mixer.get_sample_history();
+            for i in 0..1024 {
+                assert_eq!(hist[i][0].to_bits(), ref_hist[i][0].to_bits());
+                assert_eq!(hist[i][1].to_bits(), ref_hist[i][1].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn resampler_fill_frames_matches_dasp_converter() {
+        let test_cases = [
+            (44100u16, 44100u32, 0usize),
+            (44100, 44100, 1),
+            (44100, 44100, 2),
+            (44100, 44100, 3),
+            (44100, 44100, 513),
+            (22050, 44100, 0),
+            (22050, 44100, 1),
+            (22050, 44100, 2),
+            (22050, 44100, 300),
+            (44100, 48000, 400),
+            (11025, 44100, 200),
+            (44100, 22050, 500),
+            (44100, 11025, 500),
+        ];
+
+        for &(src_rate, out_rate, len) in &test_cases {
+            let mut bytes = gen_pcm16(len, true, 777 + u64::from(src_rate) + len as u64);
+            // Inject extreme/negative-odd pairs for 2x averaging verification.
+            if bytes.len() >= 16 {
+                bytes[0..4].copy_from_slice(&[0xff, 0xff, 0x00, 0x80]); // [-1, i16::MIN]
+                bytes[4..8].copy_from_slice(&[0x00, 0x00, 0xff, 0x7f]); // [0, i16::MAX]
+            }
+
+            let make_src = || {
+                DecoderStream::new(PcmDecoder::new(
+                    Cursor::new(bytes.clone()),
+                    true,
+                    src_rate,
+                    true,
+                ))
+            };
+
+            // Reference: original `dasp::signal::interpolate::Converter` + `Linear`
+            let mut ref_src = make_src();
+            let l = ref_src.next();
+            let r = ref_src.next();
+            let mut conv = dasp::signal::interpolate::Converter::from_hz_to_hz(
+                ref_src,
+                dasp::interpolate::linear::Linear::new(l, r),
+                f64::from(src_rate),
+                f64::from(out_rate),
+            );
+            let mut expected = Vec::new();
+            while !conv.is_exhausted() {
+                expected.push(conv.next());
+            }
+            let expected_pos = conv.source().source_position();
+
+            // Optimized: `ResamplerStream::fill_frames()` with irregular chunk sizes
+            let mut resampler = ResamplerStream::new(make_src(), out_rate);
+            let mut actual = Vec::new();
+            let chunks = [1usize, 3, 7, 16, 255, 256, 300];
+            let mut ci = 0;
+            while !resampler.is_exhausted() {
+                let sz = chunks[ci % chunks.len()];
+                ci += 1;
+                let mut buf = vec![[0i16; 2]; sz];
+                let n = resampler.fill_frames(&mut buf);
+                actual.extend_from_slice(&buf[..n]);
+                if n < sz {
+                    break;
+                }
+            }
+            assert!(
+                resampler.is_exhausted(),
+                "should be exhausted src={src_rate} out={out_rate} len={len}"
+            );
+            assert_eq!(
+                actual, expected,
+                "resampler mismatch src={src_rate} out={out_rate} len={len}"
+            );
+            assert_eq!(
+                resampler.source_position(),
+                expected_pos,
+                "source_position mismatch src={src_rate} out={out_rate} len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn mix_audio_exhaustion_boundary_and_channel_layouts() {
+        // Exact boundary exhaustion: a 256-frame sound mixed for exactly 256 frames
+        // remains alive until the next mix() call observes `is_exhausted()`.
+        let bytes = gen_pcm16(256, true, 123);
+        let mut mixer = AudioMixer::new(2, 44100);
+        let s = Sound {
+            id: 1,
+            format: SoundFormat {
+                compression: AudioCompression::Uncompressed,
+                sample_rate: 44100,
+                is_stereo: true,
+                is_16_bit: true,
+            },
+            num_samples: 256,
+            data: &bytes,
+        };
+        let h = mixer.register_sound(&s).unwrap();
+        let inst = mixer.start_sound(h, &default_sound_info()).unwrap();
+        let mut buf = vec![0.0f32; 256 * 2];
+        mixer.mix(&mut buf);
+        assert!(mixer.get_sound_position(inst).is_some());
+        let mut tail = vec![0.0f32; 2];
+        mixer.mix(&mut tail);
+        assert!(mixer.get_sound_position(inst).is_none());
+
+        // 0-voice silence fast path over > 2048 frames clears output and sample history.
+        let mut silent_out = vec![1.0f32; 2500 * 2];
+        mixer.mix(&mut silent_out);
+        assert!(silent_out.iter().all(|&x| x == 0.0));
+        assert!(mixer.get_sample_history().iter().all(|&f| f == [0.0, 0.0]));
+
+        // 6-channel layout preserves sentinel channels 2..6 while writing stereo to 0..2.
+        let mut mixer6 = AudioMixer::new(6, 44100);
+        let h6 = mixer6.register_sound(&s).unwrap();
+        let _inst6 = mixer6.start_sound(h6, &default_sound_info()).unwrap();
+        let mut out6 = vec![0.42f32; 300 * 6];
+        mixer6.mix(&mut out6);
+        for frame in out6.as_chunks::<6>().0 {
+            assert_eq!(&frame[2..6], &[0.42, 0.42, 0.42, 0.42]);
+        }
+
+        // 1-channel layout matches left channel of 2-channel mix.
+        let mut mixer1 = AudioMixer::new(1, 44100);
+        let h1 = mixer1.register_sound(&s).unwrap();
+        let _inst1 = mixer1.start_sound(h1, &default_sound_info()).unwrap();
+        let mut out1 = vec![0.0f32; 300];
+        mixer1.mix(&mut out1);
+        for (i, &l) in out1.iter().enumerate() {
+            assert_eq!(l.to_bits(), out6[i * 6].to_bits());
+        }
+    }
+
+    #[test]
+    fn event_sound_stream_loops_and_envelope_fill_frames_matches_next() {
+        let bytes = gen_pcm16(800, true, 555);
+        let fmt = SoundFormat {
+            compression: AudioCompression::Uncompressed,
+            sample_rate: 44100,
+            is_stereo: true,
+            is_16_bit: true,
+        };
+        let info = SoundInfo {
+            event: SoundEvent::Event,
+            in_sample: Some(50),
+            out_sample: Some(300),
+            num_loops: 3,
+            envelope: Some(vec![
+                SoundEnvelopePoint {
+                    sample: 0,
+                    left_volume: 0.2,
+                    right_volume: 0.8,
+                },
+                SoundEnvelopePoint {
+                    sample: 500,
+                    left_volume: 0.9,
+                    right_volume: 0.1,
+                },
+            ]),
+        };
+
+        let make_stream = || {
+            let dec = Box::new(PcmDecoder::new(
+                Cursor::new(ArcAsRef(Arc::from(bytes.as_slice()))),
+                fmt.is_stereo,
+                fmt.sample_rate,
+                fmt.is_16_bit,
+            ));
+            let event_stream = EventSoundStream::new_with_settings(dec, &info, 800, 0);
+            let resampled = ResamplerStream::new(event_stream, 44100);
+            let env = EnvelopeSignal::new(info.envelope.as_deref().unwrap(), 44100);
+            MulAmpStream::new(resampled, env)
+        };
+
+        let mut s_next = make_stream();
+        let mut expected = Vec::new();
+        while !s_next.is_exhausted() {
+            expected.push(s_next.next());
+        }
+
+        let mut s_fill = make_stream();
+        let mut actual = Vec::new();
+        for &sz in &[17usize, 64, 256, 512, 512] {
+            if s_fill.is_exhausted() {
+                break;
+            }
+            let mut buf = vec![[0i16; 2]; sz];
+            let n = s_fill.fill_frames(&mut buf);
+            actual.extend_from_slice(&buf[..n]);
+            if n < sz {
+                break;
+            }
+        }
+        assert!(s_fill.is_exhausted());
+        assert_eq!(actual, expected);
+    }
 }
