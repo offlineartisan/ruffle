@@ -53,6 +53,20 @@ pub trait Decoder: Iterator<Item = [i16; 2]> + Send + Sync {
 
     /// The sample rate of this audio decoder.
     fn sample_rate(&self) -> u16;
+
+    /// Decodes up to `buf.len()` stereo sample frames into `buf`, returning the
+    /// number of frames written. A return value smaller than `buf.len()` indicates
+    /// that the decoder has reached the end of the stream.
+    fn fill_frames(&mut self, buf: &mut [[i16; 2]]) -> usize {
+        for (i, dst) in buf.iter_mut().enumerate() {
+            if let Some(frame) = self.next() {
+                *dst = frame;
+            } else {
+                return i;
+            }
+        }
+        buf.len()
+    }
 }
 
 /// Instantiate a decoder for the compression that the sound data uses.
@@ -105,6 +119,11 @@ impl<T: Decoder + ?Sized> Decoder for Box<T> {
     fn sample_rate(&self) -> u16 {
         self.as_ref().sample_rate()
     }
+
+    #[inline]
+    fn fill_frames(&mut self, buf: &mut [[i16; 2]]) -> usize {
+        self.as_mut().fill_frames(buf)
+    }
 }
 
 /// Audio stream decoder.
@@ -144,6 +163,10 @@ impl Decoder for StandardStreamDecoder {
     }
     fn sample_rate(&self) -> u16 {
         self.decoder.sample_rate()
+    }
+    #[inline]
+    fn fill_frames(&mut self, buf: &mut [[i16; 2]]) -> usize {
+        self.decoder.fill_frames(buf)
     }
 }
 
@@ -192,6 +215,34 @@ impl Decoder for AdpcmStreamDecoder {
     }
     fn sample_rate(&self) -> u16 {
         self.decoder.sample_rate()
+    }
+    fn fill_frames(&mut self, buf: &mut [[i16; 2]]) -> usize {
+        let mut written = 0;
+        while written < buf.len() {
+            let n = self.decoder.fill_frames(&mut buf[written..]);
+            written += n;
+            if written == buf.len() {
+                break;
+            }
+            if let Some(audio_data) = self.tag_reader.next() {
+                let Ok(decoder) = AdpcmDecoder::new(
+                    Cursor::new(audio_data),
+                    self.format.is_stereo,
+                    self.format.sample_rate,
+                ) else {
+                    break;
+                };
+                self.decoder = decoder;
+                let n = self.decoder.fill_frames(&mut buf[written..]);
+                written += n;
+                if n == 0 {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        written
     }
 }
 
@@ -532,6 +583,10 @@ impl Decoder for StandardSubstreamDecoder {
     }
     fn sample_rate(&self) -> u16 {
         self.decoder.sample_rate()
+    }
+    #[inline]
+    fn fill_frames(&mut self, buf: &mut [[i16; 2]]) -> usize {
+        self.decoder.fill_frames(buf)
     }
 }
 
